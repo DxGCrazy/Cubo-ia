@@ -32,31 +32,52 @@ def request(url,headers=None):
 def query(face,q):
  key=os.getenv('BRAVE_API_KEY')
  provider='Brave API' if key else 'Bing RSS'
- try:
-  if key:
-   data=json.loads(request('https://api.search.brave.com/res/v1/web/search?'+up.urlencode({'q':q,'count':10}),{'X-Subscription-Token':key,'Accept':'application/json'}))
-   items=[(clean(i.get('title')),i.get('url',''),clean(i.get('description'))) for i in data.get('web',{}).get('results',[])]
-  else:
-   root=ET.fromstring(request('https://www.bing.com/search?'+up.urlencode({'q':q,'format':'rss','setlang':'pt-br'})))
-   items=[(clean(i.findtext('title')),i.findtext('link') or '',clean(i.findtext('description'))) for i in root.findall('.//item')]
-  return {'face':face,'query':q,'provider':provider,'status':'ok','items':items}
- except Exception as e:return {'face':face,'query':q,'provider':provider,'status':'falhou: '+str(e)[:180],'items':[]}
+ attempts=[]
+ def bing():
+  root=ET.fromstring(request('https://www.bing.com/search?'+up.urlencode({'q':q,'format':'rss','setlang':'pt-br','cc':'br'})))
+  return [(clean(i.findtext('title')),i.findtext('link') or '',clean(i.findtext('description'))) for i in root.findall('.//item')]
+ def duck():
+  raw=request('https://html.duckduckgo.com/html/?'+up.urlencode({'q':q,'kl':'br-pt'}),{'Accept':'text/html'}).decode('utf-8','replace')
+  if re.search(r'anomaly-modal|challenge-form|captcha',raw,re.I) and 'result__a' not in raw:raise ValueError('Consulta bloqueada pelo provedor')
+  items=[]
+  for m in re.finditer(r'<a\b(?=[^>]*\bclass=["\x27][^"\x27]*\bresult__a\b)[^>]*href=["\x27]([^"\x27]+)["\x27][^>]*>(.*?)</a>',raw,re.I|re.S):
+   u=html.unescape(m.group(1));u=up.urljoin('https://duckduckgo.com',u)
+   p=up.urlsplit(u)
+   if p.hostname in ('duckduckgo.com','html.duckduckgo.com') and p.path.startswith('/l/'):u=up.parse_qs(p.query).get('uddg',[''])[0]
+   tail=raw[m.end():m.end()+5000]
+   sm=re.search(r'<(?:a|div)\b[^>]*class=["\x27][^"\x27]*\bresult__snippet\b[^"\x27]*["\x27][^>]*>(.*?)</(?:a|div)>',tail,re.I|re.S)
+   if safe(u):items.append((clean(m.group(2)),u,clean(sm.group(1)) if sm else ''))
+  if not items and 'result__a' in raw:raise ValueError('Formato HTML não reconhecido')
+  return items
+ def brave():
+  data=json.loads(request('https://api.search.brave.com/res/v1/web/search?'+up.urlencode({'q':q,'count':10,'country':'BR','search_lang':'pt-br'}),{'X-Subscription-Token':key,'Accept':'application/json'}))
+  return [(clean(i.get('title')),i.get('url',''),clean(i.get('description'))) for i in data.get('web',{}).get('results',[])]
+ methods=[('Brave API',brave)] if key else ([('DuckDuckGo HTML',duck),('Bing RSS',bing)] if face in ('Classificados','Redes públicas','Imobiliárias') else [('Bing RSS',bing),('DuckDuckGo HTML',duck)])
+ collected=[]
+ answered=False
+ for name,fn in methods:
+  try:
+   items=fn();answered=True;attempts.append(name+': '+str(len(items))+' resultados brutos');collected+=items
+   if any(classify(t,d+' '+up.unquote(u),'',0)[3] for t,u,d in items):break
+  except Exception as e:
+   attempts.append(name+': falhou ('+str(e)[:120]+')')
+ return {'face':face,'query':q,'provider':' / '.join(name for name,fn in methods),'status':'ok' if answered else 'falhou','diagnostic':'; '.join(attempts),'raw_count':len(collected),'items':collected}
 def classify(title,desc,loc,budget):
  text=title+' '+desc;t=norm(text);tokens=set(re.findall(r'\w+',t));words=[w for w in re.findall(r'\w+',norm(loc)) if len(w)>1]
- rent=bool(re.search(r'\b(alug\w*|locacao|rent\w*|arrend\w*)\b',t))
- house=bool(re.search(r'\b(casas?|sobrados?|residencias?|houses?|homes?)\b',t))
+ rent=bool(re.search(r'\b(alug\w*|loca[cç][aã]o|locar|locavel|rent\w*|arrend\w*)\b',t))
+ house=bool(re.search(r'\b(casas?|sobrados?|residencias?|houses?|homes?|kitnets?|imoveis|imovel)\b',t))
  vals=set(float(m.group(1).replace('.','')+'.'+(m.group(2) or '00')) for m in re.finditer(r'R\$\s*(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{2}))?',text,re.I))
  price=next(iter(vals)) if len(vals)==1 else None
  comp={'locação':(.40,100 if rent else 0),'tipo casa':(.25,100 if house else 0)}
  if words:comp['localização textual']=(.25,100*sum(w in tokens for w in words)/len(words))
- if budget and price:comp['orçamento']=(.1,min(100,100*budget/price))
+ if budget and price and price>0:comp['orçamento']=(.1,min(100,100*budget/price))
  cov=sum(w for w,v in comp.values());score=sum(w*v for w,v in comp.values())/cov
  return round(score,1),round(cov*100),price,rent and house,{k:round(v,1) for k,(w,v) in comp.items()}
 def search(loc,budget,deep):
  loc=' '.join(str(loc).split())[:150];budget=float(budget or 0)
  if not math.isfinite(budget) or budget<0:raise ValueError('Orçamento inválido')
  qs=[(f,t.format(loc=loc)) for f,ts in FACE.items() for t in (ts if deep else ts[:1])]
- with cf.ThreadPoolExecutor(max_workers=3) as ex:runs=list(ex.map(lambda a:query(*a),qs))
+ with cf.ThreadPoolExecutor(max_workers=2) as ex:runs=list(ex.map(lambda a:query(*a),qs))
  if deep:
   hosts={}
   for r in runs:
@@ -68,10 +89,13 @@ def search(loc,budget,deep):
   with cf.ThreadPoolExecutor(max_workers=2) as ex:runs+=list(ex.map(lambda a:query(*a),extra))
  rows={}
  for r in runs:
+  r['candidates']=0
   for t,u,d in r.pop('items'):
    if not safe(u):continue
-   score,cov,price,match,details=classify(t,d,loc,budget)
+   score,cov,price,match,details=classify(t,d+' '+up.unquote(u).replace('-',' ').replace('/',' '),loc,budget)
    if not match:continue
+   if loc and details.get('localização textual',0)==0:continue
+   r['candidates']+=1
    u=canonical(u)
    if u not in rows:rows[u]={'title':t[:300],'desc':d[:1000],'url':u,'score':score,'coverage':cov,'price':price,'details':details,'faces':[]}
    if r['face'] not in rows[u]['faces']:rows[u]['faces'].append(r['face'])
@@ -83,6 +107,7 @@ def search(loc,budget,deep):
   for r in result:
    old=db.execute('SELECT first_seen FROM ads WHERE url=?',(r['url'],)).fetchone();r['novo']=old is None;r['primeira_coleta']=old[0] if old else now
    db.execute('INSERT INTO ads VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET last_seen=excluded.last_seen',(r['url'],r['primeira_coleta'],now))
+ print('Busca concluída: consultas='+str(len(runs))+' brutos='+str(sum(r.get('raw_count',0) for r in runs))+' candidatos='+str(len(result))+' fontes='+str([r['diagnostic'] for r in runs]),flush=True)
  return {'rows':result,'runs':runs,'successes':sum(r['status']=='ok' for r in runs),'total':len(runs),'location':loc,'collected':now}
 def crime(count,pop,months):
  count=float(count);pop=float(pop);months=float(months)
@@ -106,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
  def do_HEAD(self):
   self.do_GET()
  def do_GET(self):
-  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok'});return
+  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.3'});return
   if not self.auth():return
   if up.urlsplit(self.path).path in ('/','/index.html'):self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
   else:self.send(404,{'error':'Não encontrado'})
