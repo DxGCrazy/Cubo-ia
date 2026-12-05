@@ -102,11 +102,13 @@ class Handler(BaseHTTPRequestHandler):
   except (ValueError,UnicodeError):pass
   self.send_response(401);self.send_header('WWW-Authenticate','Basic realm="CUBO IA", charset="UTF-8"');self.send_header('Cache-Control','no-store');self.end_headers();return False
  def send(self,status,data,ctype='application/json; charset=utf-8'):
-  self.send_response(status);self.send_header('Content-Type',ctype);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode())
+  self.send_response(status);self.send_header('Content-Type',ctype);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode()) if self.command!='HEAD' else None
+ def do_HEAD(self):
+  self.do_GET()
  def do_GET(self):
-  if self.path=='/health':self.send(200,{'status':'ok'});return
+  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok'});return
   if not self.auth():return
-  if self.path=='/':self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
+  if up.urlsplit(self.path).path in ('/','/index.html'):self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
   else:self.send(404,{'error':'Não encontrado'})
  def do_POST(self):
   if not self.auth():return
@@ -117,11 +119,11 @@ class Handler(BaseHTTPRequestHandler):
    n=int(self.headers.get('Content-Length','0'))
    if not 0<n<20000:raise ValueError('Pedido inválido')
    d=json.loads(self.rfile.read(n))
-   if self.path=='/search':
+   if up.urlsplit(self.path).path=='/search':
     if not LOCK.acquire(False):self.send(429,{'error':'Outra pesquisa em andamento'});return
     try:self.send(200,search(d.get('loc',''),d.get('budget',0),bool(d.get('deep'))))
     finally:LOCK.release()
-   elif self.path=='/crime':self.send(200,crime(d['count'],d['pop'],d['months']))
+   elif up.urlsplit(self.path).path=='/crime':self.send(200,crime(d['count'],d['pop'],d['months']))
    else:self.send(404,{'error':'Não encontrado'})
   except Exception as e:self.send(400,{'error':str(e)[:200]})
 if __name__=='__main__':
