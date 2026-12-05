@@ -29,7 +29,7 @@ def request(url,headers=None):
   data=r.read(2000001)
   if len(data)>2000000:raise ValueError('Resposta excede limite')
   return data
-def query(face,q):
+def query(face,q,try_keyless=False):
  key=os.getenv('BRAVE_API_KEY')
  tavily_key=os.getenv('TAVILY_API_KEY')
  provider='Brave API' if key else 'Bing RSS'
@@ -54,14 +54,17 @@ def query(face,q):
   data=json.loads(request('https://api.search.brave.com/res/v1/web/search?'+up.urlencode({'q':q,'count':10,'country':'BR','search_lang':'pt-br'}),{'X-Subscription-Token':key,'Accept':'application/json'}))
   return [(clean(i.get('title')),i.get('url',''),clean(i.get('description'))) for i in data.get('web',{}).get('results',[])]
  def tavily():
-  payload={'query':q,'search_depth':'basic','max_results':15,'include_answer':False,'include_raw_content':False,'auto_parameters':False}
+  payload={'query':q,'search_depth':'basic','max_results':10,'include_answer':False,'include_raw_content':False,'auto_parameters':False}
   domain=re.search(r'\bsite:([a-z0-9.-]+)',q,re.I)
   if domain:
    payload['include_domains']=[domain.group(1)];payload['query']=re.sub(r'\bsite:[a-z0-9.-]+\s*','',q,flags=re.I)
-  req=ur.Request('https://api.tavily.com/search',data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+tavily_key,'Content-Type':'application/json'},method='POST')
+  headers={'Content-Type':'application/json'}
+  if tavily_key:headers['Authorization']='Bearer '+tavily_key
+  else:headers['X-Tavily-Access-Mode']='keyless'
+  req=ur.Request('https://api.tavily.com/search',data=json.dumps(payload).encode(),headers=headers,method='POST')
   with ur.urlopen(req,timeout=15) as r:data=json.loads(r.read(2000000))
   return [(clean(i.get('title')),i.get('url',''),clean(i.get('content'))) for i in data.get('results',[])]
- methods=[('Tavily API',tavily)] if tavily_key else [('Brave API',brave)] if key else ([('DuckDuckGo HTML',duck),('Bing RSS',bing)] if face in ('Classificados','Redes públicas','Imobiliárias') else [('Bing RSS',bing),('DuckDuckGo HTML',duck)])
+ methods=[('Tavily API',tavily)] if tavily_key else [('Tavily sem chave',tavily)] if try_keyless else [('Brave API',brave)] if key else ([('DuckDuckGo HTML',duck),('Bing RSS',bing)] if face in ('Classificados','Redes públicas','Imobiliárias') else [('Bing RSS',bing),('DuckDuckGo HTML',duck)])
  collected=[]
  answered=False
  for name,fn in methods:
@@ -113,8 +116,15 @@ def search(loc,budget,deep):
  if not loc:raise ValueError('Informe a localização desejada. Não há cidade fixa.')
  if not math.isfinite(budget) or budget<0:raise ValueError('Orçamento inválido')
  qs=[(f,t.format(loc=loc)) for f,ts in FACE.items() for t in (ts if deep and not os.getenv('TAVILY_API_KEY') else ts[:1])]
- with cf.ThreadPoolExecutor(max_workers=2) as ex:runs=list(ex.map(lambda a:query(*a),qs))
- if deep and not os.getenv('TAVILY_API_KEY'):
+ if os.getenv('TAVILY_API_KEY') or os.getenv('BRAVE_API_KEY'):
+  with cf.ThreadPoolExecutor(max_workers=2) as ex:runs=list(ex.map(lambda a:query(*a),qs))
+ else:
+  # Limit anonymous Tavily requests; stop at first provider failure and do not retry it.
+  runs=[query('Busca geral',f'casa para alugar {loc} anúncios individuais preço quartos',True)]
+  if deep and runs[0]['status']=='ok':
+   runs.append(query('Classificados',f'casa para alugar {loc} OLX imobiliária anúncios',True))
+  with cf.ThreadPoolExecutor(max_workers=2) as ex:runs+=list(ex.map(lambda a:query(*a),[(f,t[0].format(loc=loc)) for f,t in FACE.items()]))
+ if deep and os.getenv('BRAVE_API_KEY') and not os.getenv('TAVILY_API_KEY'):
   hosts={}
   for r in runs:
    for t,u,d in r['items']:
@@ -168,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
  def do_HEAD(self):
   self.do_GET()
  def do_GET(self):
-  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.4'});return
+  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.5'});return
   if not self.auth():return
   if up.urlsplit(self.path).path in ('/','/index.html'):self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
   else:self.send(404,{'error':'Não encontrado'})
@@ -190,4 +200,9 @@ class Handler(BaseHTTPRequestHandler):
   except Exception as e:self.send(400,{'error':str(e)[:200]})
 if __name__=='__main__':
  if len(PASSWORD)<16:raise SystemExit('Configure CUBO_PASSWORD (16+ caracteres)')
- ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8765'))),Handler).serve_forever()
+ server=ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8765'))),Handler)
+ def smoke():
+  r=query('Verificação','Tavily Search API',True)
+  print('TAVILY_SMOKE: '+r['status']+'; '+r['diagnostic'],flush=True)
+ threading.Thread(target=smoke,daemon=True).start()
+ server.serve_forever()
