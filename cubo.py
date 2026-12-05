@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import base64,hmac,concurrent.futures as cf,html,json,math,os,re,sqlite3,threading,unicodedata,urllib.parse as up,urllib.request as ur,xml.etree.ElementTree as ET
+import time,base64,hmac,concurrent.futures as cf,html,json,math,os,re,sqlite3,threading,unicodedata,urllib.parse as up,urllib.request as ur,xml.etree.ElementTree as ET
 from datetime import datetime,timezone
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -7,6 +7,8 @@ ROOT=Path(__file__).resolve().parent
 DB=ROOT/'cubo.sqlite3'
 PASSWORD=os.getenv('CUBO_PASSWORD','')
 LOCK=threading.BoundedSemaphore(1)
+JOBS={}
+JOBS_GUARD=threading.Lock()
 FACE={
  'Busca geral':['casa para alugar {loc}','alugo casa {loc}','aluguel residencial casa {loc}'],
  'Classificados':['site:olx.com.br casa aluguel {loc}','site:vivareal.com.br casa aluguel {loc}','site:zapimoveis.com.br casa aluguel {loc}'],
@@ -25,7 +27,7 @@ def canonical(u):
  return up.urlunsplit((p.scheme.lower(),p.netloc.lower(),p.path.rstrip('/') or '/',up.urlencode(sorted(pairs)),''))
 def request(url,headers=None):
  req=ur.Request(url,headers={'User-Agent':'CuboIA/0.2 public-search','Accept':'application/rss+xml, application/json, */*',**(headers or {})})
- with ur.urlopen(req,timeout=10) as r:
+ with ur.urlopen(req,timeout=6) as r:
   data=r.read(2000001)
   if len(data)>2000000:raise ValueError('Resposta excede limite')
   return data
@@ -62,9 +64,9 @@ def query(face,q,try_keyless=False):
   if tavily_key:headers['Authorization']='Bearer '+tavily_key
   else:headers['X-Tavily-Access-Mode']='keyless'
   req=ur.Request('https://api.tavily.com/search',data=json.dumps(payload).encode(),headers=headers,method='POST')
-  with ur.urlopen(req,timeout=15) as r:data=json.loads(r.read(2000000))
+  with ur.urlopen(req,timeout=12) as r:data=json.loads(r.read(2000000))
   return [(clean(i.get('title')),i.get('url',''),clean(i.get('content'))) for i in data.get('results',[])]
- methods=[('Tavily API',tavily)] if tavily_key else [('Tavily sem chave',tavily)] if try_keyless else [('Brave API',brave)] if key else ([('DuckDuckGo HTML',duck),('Bing RSS',bing)] if face in ('Classificados','Redes públicas','Imobiliárias') else [('Bing RSS',bing),('DuckDuckGo HTML',duck)])
+ methods=[('Tavily API',tavily)] if tavily_key else [('Brave API',brave)] if key else [('Tavily sem chave',tavily)] if try_keyless else [('Bing RSS',bing)]
  collected=[]
  answered=False
  for name,fn in methods:
@@ -119,11 +121,12 @@ def search(loc,budget,deep):
  if os.getenv('TAVILY_API_KEY') or os.getenv('BRAVE_API_KEY'):
   with cf.ThreadPoolExecutor(max_workers=2) as ex:runs=list(ex.map(lambda a:query(*a),qs))
  else:
-  # Limit anonymous Tavily requests; stop at first provider failure and do not retry it.
   runs=[query('Busca geral',f'casa para alugar {loc} anúncios individuais preço quartos',True)]
   if deep and runs[0]['status']=='ok':
    runs.append(query('Classificados',f'casa para alugar {loc} OLX imobiliária anúncios',True))
-  with cf.ThreadPoolExecutor(max_workers=2) as ex:runs+=list(ex.map(lambda a:query(*a),[(f,t[0].format(loc=loc)) for f,t in FACE.items()]))
+  if not any(r['status']=='ok' and r['items'] for r in runs):
+   # Only use bounded Bing fallback when Tavily fails or returns no results.
+   with cf.ThreadPoolExecutor(max_workers=2) as ex:runs+=list(ex.map(lambda a:query(*a),[(f,FACE[f][0].format(loc=loc)) for f in ('Busca geral','Classificados','Imobiliárias')]))
  if deep and os.getenv('BRAVE_API_KEY') and not os.getenv('TAVILY_API_KEY'):
   hosts={}
   for r in runs:
@@ -164,6 +167,30 @@ def crime(count,pop,months):
  lo=0 if count==0 else wh(count,-1.95996398454)
  hi=-math.log(.025) if count==0 else wh(count+1,1.95996398454)
  return {'rate':round(count*scale,2),'lo':round(lo*scale,2),'hi':round(hi*scale,2),'note':'IC 95% Poisson aproximado; não inclui subnotificação nem mede risco individual.'}
+def start_job(job_id,d):
+ if not re.fullmatch(r'[a-f0-9-]{36}',job_id):raise ValueError('Identificador de pesquisa inválido')
+ with JOBS_GUARD:
+  now=time.monotonic()
+  for k in list(JOBS):
+   if JOBS[k]['state']!='running' and now-JOBS[k]['started']>900:del JOBS[k]
+  if job_id in JOBS:return {'job':job_id,'state':JOBS[job_id]['state']}
+  if len(JOBS)>=20:
+   done=[k for k,v in JOBS.items() if v['state']!='running']
+   if done:del JOBS[min(done,key=lambda k:JOBS[k]['started'])]
+  if not LOCK.acquire(False):raise ValueError('Outra pesquisa em andamento. Aguarde a conclusão antes de iniciar outra.')
+  JOBS[job_id]={'state':'running','started':now}
+ def worker():
+  try:
+   result=search(d.get('loc',''),d.get('budget',0),bool(d.get('deep')))
+   with JOBS_GUARD:JOBS[job_id].update(state='done',result=result)
+  except Exception as e:
+   with JOBS_GUARD:JOBS[job_id].update(state='failed',error=str(e)[:200])
+  finally:LOCK.release()
+ try:threading.Thread(target=worker,daemon=True).start()
+ except Exception:
+  with JOBS_GUARD:JOBS.pop(job_id,None)
+  LOCK.release();raise
+ return {'job':job_id,'state':'running'}
 class Handler(BaseHTTPRequestHandler):
  def auth(self):
   try:
@@ -178,9 +205,18 @@ class Handler(BaseHTTPRequestHandler):
  def do_HEAD(self):
   self.do_GET()
  def do_GET(self):
-  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.5'});return
+  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.6'});return
   if not self.auth():return
-  if up.urlsplit(self.path).path in ('/','/index.html'):self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
+  path=up.urlsplit(self.path).path
+  if path.startswith('/search/status/'):
+   job_id=path.rsplit('/',1)[-1]
+   with JOBS_GUARD:
+    job=JOBS.get(job_id)
+    result=dict(job) if job else None
+   if result is None:self.send(404,{'error':'Pesquisa expirada ou servidor reiniciado'});return
+   result['elapsed']=round(time.monotonic()-result.pop('started'))
+   self.send(200,result);return
+  if path in ('/','/index.html'):self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
   else:self.send(404,{'error':'Não encontrado'})
  def do_POST(self):
   if not self.auth():return
@@ -191,6 +227,8 @@ class Handler(BaseHTTPRequestHandler):
    n=int(self.headers.get('Content-Length','0'))
    if not 0<n<20000:raise ValueError('Pedido inválido')
    d=json.loads(self.rfile.read(n))
+   if up.urlsplit(self.path).path=='/search/start':
+    self.send(202,start_job(str(d.get('job','')),d));return
    if up.urlsplit(self.path).path=='/search':
     if not LOCK.acquire(False):self.send(429,{'error':'Outra pesquisa em andamento'});return
     try:self.send(200,search(d.get('loc',''),d.get('budget',0),bool(d.get('deep'))))
@@ -201,8 +239,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
  if len(PASSWORD)<16:raise SystemExit('Configure CUBO_PASSWORD (16+ caracteres)')
  server=ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8765'))),Handler)
- def smoke():
-  r=query('Verificação','Tavily Search API',True)
-  print('TAVILY_SMOKE: '+r['status']+'; '+r['diagnostic'],flush=True)
- threading.Thread(target=smoke,daemon=True).start()
  server.serve_forever()
