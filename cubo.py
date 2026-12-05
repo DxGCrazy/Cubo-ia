@@ -31,6 +31,7 @@ def request(url,headers=None):
   return data
 def query(face,q):
  key=os.getenv('BRAVE_API_KEY')
+ tavily_key=os.getenv('TAVILY_API_KEY')
  provider='Brave API' if key else 'Bing RSS'
  attempts=[]
  def bing():
@@ -52,7 +53,15 @@ def query(face,q):
  def brave():
   data=json.loads(request('https://api.search.brave.com/res/v1/web/search?'+up.urlencode({'q':q,'count':10,'country':'BR','search_lang':'pt-br'}),{'X-Subscription-Token':key,'Accept':'application/json'}))
   return [(clean(i.get('title')),i.get('url',''),clean(i.get('description'))) for i in data.get('web',{}).get('results',[])]
- methods=[('Brave API',brave)] if key else ([('DuckDuckGo HTML',duck),('Bing RSS',bing)] if face in ('Classificados','Redes públicas','Imobiliárias') else [('Bing RSS',bing),('DuckDuckGo HTML',duck)])
+ def tavily():
+  payload={'query':q,'search_depth':'basic','max_results':15,'include_answer':False,'include_raw_content':False,'auto_parameters':False}
+  domain=re.search(r'\bsite:([a-z0-9.-]+)',q,re.I)
+  if domain:
+   payload['include_domains']=[domain.group(1)];payload['query']=re.sub(r'\bsite:[a-z0-9.-]+\s*','',q,flags=re.I)
+  req=ur.Request('https://api.tavily.com/search',data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+tavily_key,'Content-Type':'application/json'},method='POST')
+  with ur.urlopen(req,timeout=15) as r:data=json.loads(r.read(2000000))
+  return [(clean(i.get('title')),i.get('url',''),clean(i.get('content'))) for i in data.get('results',[])]
+ methods=[('Tavily API',tavily)] if tavily_key else [('Brave API',brave)] if key else ([('DuckDuckGo HTML',duck),('Bing RSS',bing)] if face in ('Classificados','Redes públicas','Imobiliárias') else [('Bing RSS',bing),('DuckDuckGo HTML',duck)])
  collected=[]
  answered=False
  for name,fn in methods:
@@ -73,12 +82,39 @@ def classify(title,desc,loc,budget):
  if budget and price and price>0:comp['orçamento']=(.1,min(100,100*budget/price))
  cov=sum(w for w,v in comp.values());score=sum(w*v for w,v in comp.values())/cov
  return round(score,1),round(cov*100),price,rent and house,{k:round(v,1) for k,(w,v) in comp.items()}
+def location_match(text,loc):
+ # Match the complete municipality phrase, not just generic tokens like "do" or "Ceará".
+ # Comma-separated fields: all substantial locality components other than state qualifiers.
+ state_names=set('acre alagoas amapa amazonas bahia ceara espirito-santo goias maranhao mato-grosso mato-grosso-do-sul minas-gerais para paraiba parana pernambuco piaui rio-de-janeiro rio-grande-do-norte rio-grande-do-sul rondonia roraima santa-catarina sao-paulo sergipe tocantins distrito-federal'.replace('-','_').split())
+ state_names={x.replace('_',' ') for x in state_names}
+ state_codes=set('ac al ap am ba ce df es go ma mt ms mg pa pb pr pe pi rj rn rs ro rr sc sp se to'.split())
+ parts=[norm(p).strip() for p in re.split(r'[,;]',loc) if p.strip()]
+ if not parts:return True
+ def words(t):return ' '.join(re.findall(r'[a-z0-9]+',norm(t)))
+ flat=' '+words(text)+' '
+ required=[p for p in parts if p not in state_names and p not in state_codes] or parts
+ return all(' '+words(p)+' ' in flat for p in required if words(p))
+def listing_kind(title,desc,url,loc):
+ text=title+' '+desc+' '+up.unquote(url).replace('-',' ').replace('/',' ')
+ if not location_match(text,loc):return None
+ t=norm(text);p=up.urlsplit(url);path=norm(up.unquote(p.path));h=p.hostname or ''
+ if not re.search(r'\b(casas?|sobrados?|residencias?|houses?)\b',t):return None
+ if not re.search(r'\b(alug\w*|locacao|locar|rent\w*|arrend\w*)\b',t):return None
+ if path in ('','/'):return None
+ detail_id=bool(re.search(r'(?:-|\b)(?:id-?)?\d{6,}(?:/|\.html|$)',path)) or bool(re.search(r'/(?:imovel|imoveis|property|anuncio|listing|properties)/[^/]+/\d{3,}/?$',path))
+ has_rooms=bool(re.search(r'\b\d+\s*(?:quartos?|dormitorios?|suites?)\b',t))
+ has_price=bool(re.search(r'R\$\s*\d',title+' '+desc,re.I))
+ category_title=bool(re.search(r'\b(casas|imoveis|apartamentos)\s+(?:para\s+)?(?:alug\w*|locacao)\b',norm(title)))
+ social=any(h==domain or h.endswith('.'+domain) for domain in ('facebook.com','instagram.com'))
+ individual=detail_id or (social and bool(re.search(r'/(?:p|reel|posts|permalink|videos)/',path))) or (has_rooms and has_price and not category_title and bool(re.search(r'\b(casa|sobrado|residencia)\b',norm(title))))
+ return 'anuncio' if individual else 'pagina_local'
 def search(loc,budget,deep):
  loc=' '.join(str(loc).split())[:150];budget=float(budget or 0)
+ if not loc:raise ValueError('Informe a localização desejada. Não há cidade fixa.')
  if not math.isfinite(budget) or budget<0:raise ValueError('Orçamento inválido')
- qs=[(f,t.format(loc=loc)) for f,ts in FACE.items() for t in (ts if deep else ts[:1])]
+ qs=[(f,t.format(loc=loc)) for f,ts in FACE.items() for t in (ts if deep and not os.getenv('TAVILY_API_KEY') else ts[:1])]
  with cf.ThreadPoolExecutor(max_workers=2) as ex:runs=list(ex.map(lambda a:query(*a),qs))
- if deep:
+ if deep and not os.getenv('TAVILY_API_KEY'):
   hosts={}
   for r in runs:
    for t,u,d in r['items']:
@@ -93,14 +129,15 @@ def search(loc,budget,deep):
   for t,u,d in r.pop('items'):
    if not safe(u):continue
    score,cov,price,match,details=classify(t,d+' '+up.unquote(u).replace('-',' ').replace('/',' '),loc,budget)
-   if not match:continue
-   if loc and details.get('localização textual',0)==0:continue
+   kind=listing_kind(t,d,u,loc)
+   if not match or not kind:continue
+   if budget and price is not None and price>budget:continue
    r['candidates']+=1
    u=canonical(u)
-   if u not in rows:rows[u]={'title':t[:300],'desc':d[:1000],'url':u,'score':score,'coverage':cov,'price':price,'details':details,'faces':[]}
+   if u not in rows:rows[u]={'title':t[:300],'desc':d[:1000],'url':u,'kind':kind,'score':score,'coverage':cov,'price':price,'details':details,'faces':[]}
    if r['face'] not in rows[u]['faces']:rows[u]['faces'].append(r['face'])
    if score>rows[u]['score']:rows[u].update(title=t[:300],desc=d[:1000],score=score,coverage=cov,price=price,details=details)
- result=sorted(rows.values(),key=lambda r:(-r['score'],-r['coverage'],r['url']))[:150]
+ result=sorted(rows.values(),key=lambda r:(r['kind']!='anuncio',-r['score'],-r['coverage'],r['url']))[:150]
  now=datetime.now(timezone.utc).isoformat(timespec='seconds')
  with sqlite3.connect(DB,timeout=10) as db:
   db.execute('CREATE TABLE IF NOT EXISTS ads(url TEXT PRIMARY KEY,first_seen TEXT,last_seen TEXT)')
@@ -108,7 +145,7 @@ def search(loc,budget,deep):
    old=db.execute('SELECT first_seen FROM ads WHERE url=?',(r['url'],)).fetchone();r['novo']=old is None;r['primeira_coleta']=old[0] if old else now
    db.execute('INSERT INTO ads VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET last_seen=excluded.last_seen',(r['url'],r['primeira_coleta'],now))
  print('Busca concluída: consultas='+str(len(runs))+' brutos='+str(sum(r.get('raw_count',0) for r in runs))+' candidatos='+str(len(result))+' fontes='+str([r['diagnostic'] for r in runs]),flush=True)
- return {'rows':result,'runs':runs,'successes':sum(r['status']=='ok' for r in runs),'total':len(runs),'location':loc,'collected':now}
+ return {'rows':[r for r in result if r['kind']=='anuncio'],'local_pages':[r for r in result if r['kind']=='pagina_local'],'runs':runs,'successes':sum(r['status']=='ok' for r in runs),'total':len(runs),'location':loc,'collected':now}
 def crime(count,pop,months):
  count=float(count);pop=float(pop);months=float(months)
  if not all(math.isfinite(v) for v in (count,pop,months)) or count<0 or count!=int(count) or pop<=0 or not 0<months<=120:raise ValueError('Dados inválidos')
@@ -131,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
  def do_HEAD(self):
   self.do_GET()
  def do_GET(self):
-  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.3'});return
+  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.4'});return
   if not self.auth():return
   if up.urlsplit(self.path).path in ('/','/index.html'):self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
   else:self.send(404,{'error':'Não encontrado'})
