@@ -137,16 +137,29 @@ def search(loc,budget,deep):
   extra=[('Exploração de fontes',f'site:{h} aluga-se casa {loc}') for h in sorted(hosts,key=lambda h:(-hosts[h],h))[:3]]
   with cf.ThreadPoolExecutor(max_workers=2) as ex:runs+=list(ex.map(lambda a:query(*a),extra))
  rows={}
+ raw_results=[]
+ seen_raw=set()
  for r in runs:
   r['candidates']=0
-  for t,u,d in r.pop('items'):
-   if not safe(u):continue
+  for position,(t,u,d) in enumerate(r.pop('items'),1):
+   item={'title':t,'url':u,'desc':d,'face':r['face'],'query':r['query'],'provider':r['provider'],'position':position,'safe_url':safe(u),'duplicate':False,'status':'Descartado','reason':''}
+   raw_results.append(item)
+   if not item['safe_url']:
+    item['reason']='Endereço inválido ou não permitido';continue
+   normalized=canonical(u)
+   item['duplicate']=normalized in seen_raw
+   seen_raw.add(normalized)
    score,cov,price,match,details=classify(t,d+' '+up.unquote(u).replace('-',' ').replace('/',' '),loc,budget)
    kind=listing_kind(t,d,u,loc)
-   if not match or not kind:continue
-   if budget and price is not None and price>budget:continue
+   item.update(score=score,coverage=cov,price=price,details=details)
+   if not match or not kind:
+    item['reason']='Não atende aos critérios de localização, tipo ou locação';continue
+   if budget and price is not None and price>budget:
+    item['reason']='Valor citado acima do orçamento';continue
+   item['status']='Possível anúncio individual' if kind=='anuncio' else 'Página de busca local'
+   item['reason']='Classificação automática; disponibilidade não verificada'
    r['candidates']+=1
-   u=canonical(u)
+   u=normalized
    if u not in rows:rows[u]={'title':t[:300],'desc':d[:1000],'url':u,'kind':kind,'score':score,'coverage':cov,'price':price,'details':details,'faces':[]}
    if r['face'] not in rows[u]['faces']:rows[u]['faces'].append(r['face'])
    if score>rows[u]['score']:rows[u].update(title=t[:300],desc=d[:1000],score=score,coverage=cov,price=price,details=details)
@@ -158,7 +171,7 @@ def search(loc,budget,deep):
    old=db.execute('SELECT first_seen FROM ads WHERE url=?',(r['url'],)).fetchone();r['novo']=old is None;r['primeira_coleta']=old[0] if old else now
    db.execute('INSERT INTO ads VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET last_seen=excluded.last_seen',(r['url'],r['primeira_coleta'],now))
  print('Busca concluída: consultas='+str(len(runs))+' brutos='+str(sum(r.get('raw_count',0) for r in runs))+' candidatos='+str(len(result))+' fontes='+str([r['diagnostic'] for r in runs]),flush=True)
- return {'rows':[r for r in result if r['kind']=='anuncio'],'local_pages':[r for r in result if r['kind']=='pagina_local'],'runs':runs,'successes':sum(r['status']=='ok' for r in runs),'total':len(runs),'location':loc,'collected':now}
+ return {'raw_results':raw_results,'rows':[r for r in result if r['kind']=='anuncio'],'local_pages':[r for r in result if r['kind']=='pagina_local'],'runs':runs,'successes':sum(r['status']=='ok' for r in runs),'total':len(runs),'location':loc,'collected':now}
 def crime(count,pop,months):
  count=float(count);pop=float(pop);months=float(months)
  if not all(math.isfinite(v) for v in (count,pop,months)) or count<0 or count!=int(count) or pop<=0 or not 0<months<=120:raise ValueError('Dados inválidos')
@@ -205,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
  def do_HEAD(self):
   self.do_GET()
  def do_GET(self):
-  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.6'});return
+  if up.urlsplit(self.path).path=='/health':self.send(200,{'status':'ok','version':'0.7'});return
   if not self.auth():return
   path=up.urlsplit(self.path).path
   if path.startswith('/search/status/'):
